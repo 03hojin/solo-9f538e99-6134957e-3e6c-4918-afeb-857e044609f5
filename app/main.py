@@ -22,6 +22,10 @@ from .schemas import (
     BlockResponse,
     ConfigResponse,
     MigrationResponse,
+    PairReadResponse,
+    PairSwapCompleted,
+    PairSwapResponse,
+    PairWriteRequest,
     RegionDetailResponse,
     RegionResponse,
     SlotRecord,
@@ -36,9 +40,10 @@ def _to_block_response(group_id: int, block_id: int, row: dict) -> BlockResponse
     return BlockResponse(
         group_id=group_id,
         block_id=block_id,
-        seq=row["seq"],
-        region_id=row["region_id"],
-        slot_index=row["slot_index"],
+        seq=row.get("seq"),
+        region_id=row.get("region_id"),
+        slot_index=row.get("slot_index"),
+        staged=bool(row.get("staged", False)),
         length=len(raw),
         data_ascii="".join(chr(b) if 32 <= b < 127 else "." for b in raw),
         data_base64=base64.b64encode(raw).decode("ascii"),
@@ -59,6 +64,7 @@ def create_app() -> FastAPI:
         app.state.store = store_mod.PartitionStore(db_path, slots, block_size)
         app.state.write_lock = asyncio.Lock()
         app.state.last_step = None
+        app.state.last_pair_step = None
         # 重启恢复：补完可能停在 finalize 中途的搬迁
         app.state.recovery = app.state.store.recover()
         yield
@@ -86,24 +92,58 @@ def create_app() -> FastAPI:
         调用方须保证搬迁已启动（至少 pending 行已登记）。
         """
         store = get_store(req)
-        while store.get_migration() is not None:
+        while True:
             async with req.app.state.write_lock:
-                step = store.migration_step()
+                if store.get_migration() is None:
+                    break
+                try:
+                    step = store.migration_step()
+                except store_mod.NoMigration:
+                    break  # 另一请求已跑完，收尾即可
             req.app.state.last_step = step
-            if step_delay:
-                await asyncio.sleep(step_delay)
-            else:
-                await asyncio.sleep(0)
+            await _yield_step()
+
+    async def _yield_step() -> None:
+        if step_delay:
+            await asyncio.sleep(step_delay)
+        else:
+            await asyncio.sleep(0)
+
+    async def _drain_pair_swap(req: Request) -> None:
+        """把当前成对覆盖的落位阶段跑完。
+
+        两个新值在 start_pair_swap 提交时已同时生效（读得到），这里只是
+        逐块把正文落位到物理区。每步独立事务，步间释放写锁，读全程可用。
+        只有走到 b_done（两块均落位且腾出一个空区）才算成功。
+        """
+        store = get_store(req)
+        while True:
+            async with req.app.state.write_lock:
+                if store.get_pair_swap() is None:
+                    break
+                try:
+                    step = store.pair_swap_step()
+                except store_mod.NoPairSwap:
+                    break  # 并发续跑已收尾
+            req.app.state.last_pair_step = step
+            await _yield_step()
 
     # ---------------------------------------------------------------- 异常映射
     @app.exception_handler(store_mod.StoreError)
     async def store_error_handler(_: Request, exc: store_mod.StoreError):
         code = status.HTTP_409_CONFLICT
+        headers = None
         if isinstance(exc, store_mod.NoSpare):
             code = status.HTTP_503_SERVICE_UNAVAILABLE
         if isinstance(exc, store_mod.NoActiveRegion):
             code = status.HTTP_503_SERVICE_UNAVAILABLE
-        return JSONResponse(status_code=code, content={"detail": str(exc)})
+        if isinstance(exc, store_mod.BlockNotFound):
+            code = status.HTTP_404_NOT_FOUND
+        if code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            headers = {"Retry-After": RETRY_AFTER_SECONDS}
+        return JSONResponse(
+            status_code=code, content={"detail": str(exc)}, headers=headers
+        )
 
     # ---------------------------------------------------------------- 元信息
     @app.get("/config", response_model=ConfigResponse, tags=["meta"])
@@ -126,6 +166,10 @@ def create_app() -> FastAPI:
         response_model=BlockResponse,
         tags=["blocks"],
         summary="按组号+块号读取定长数据的最新值",
+        description=(
+            "单块读取同样遵守成对覆盖的生效边界：已生效但尚未落位的值会直接读回，"
+            "此时物理区号与槽号为空、staged=true。"
+        ),
     )
     def read_block(group_id: int, block_id: int, req: Request):
         store = get_store(req)
@@ -137,6 +181,157 @@ def create_app() -> FastAPI:
         if row is None:
             raise HTTPException(404, f"组 {group_id} 块 {block_id} 尚无数据")
         return _to_block_response(group_id, block_id, row)
+
+    # ------------------------------------------------------------ 成对读 / 覆盖
+    @app.get(
+        "/pairs/read",
+        response_model=PairReadResponse,
+        tags=["pairs"],
+        summary="成对读取两个块：只会同时看到两个旧值或两个新值",
+        description=(
+            "两个块在同一个读快照里取值。若两个块正属于同一次成对覆盖，"
+            "覆盖生效前读回两个旧值，生效后读回两个新值，绝无一新一旧；"
+            "覆盖进行中照常可读，reads 不会被落位过程阻塞。"
+        ),
+    )
+    def read_pair(
+        group_a: int,
+        block_a: int,
+        group_b: int,
+        block_b: int,
+        req: Request,
+    ):
+        store = get_store(req)
+        slots = store.slots_per_region
+        for gid, bid, label in (
+            (group_a, block_a, "a"),
+            (group_b, block_b, "b"),
+        ):
+            if not (0 <= gid < store_mod.GROUP_COUNT):
+                raise HTTPException(422, f"group_{label} 须在 0..{store_mod.GROUP_COUNT - 1}")
+            if not (0 <= bid < slots):
+                raise HTTPException(422, f"block_{label} 须在 0..{slots - 1}")
+        if (group_a, block_a) == (group_b, block_b):
+            raise HTTPException(422, "成对读取的两个块必须不同")
+        if group_a == group_b:
+            raise HTTPException(422, "成对读取必须选择不同组的两个块")
+        row_a, row_b = store.read_pair(group_a, block_a, group_b, block_b)
+        pair = store.get_pair_swap()
+        pair_id = None
+        if pair is not None:
+            target = {(group_a, block_a), (group_b, block_b)}
+            if target == {(pair["group_a"], pair["block_a"]), (pair["group_b"], pair["block_b"])}:
+                pair_id = "1"
+        return PairReadResponse(
+            group_a=group_a,
+            block_a=block_a,
+            group_b=group_b,
+            block_b=block_b,
+            block_a_value=(
+                None if row_a is None else _to_block_response(group_a, block_a, row_a)
+            ),
+            block_b_value=(
+                None if row_b is None else _to_block_response(group_b, block_b, row_b)
+            ),
+            consistent=(row_a is None) == (row_b is None),
+            pair_id=pair_id,
+        )
+
+    @app.put(
+        "/pairs/swap",
+        response_model=PairSwapCompleted,
+        tags=["pairs"],
+        summary="成对覆盖：两个不同组的已有块同时换成新值（单 spare 顺序轮转）",
+        description=(
+            "两个新值在同一事务里生效，因此成对读取只会看到两个旧值或两个新值。"
+            "两组都可写满有效块；落位只用一个 spare 区：先轮转 A 组并释放其旧区，"
+            "再用该空区轮转 B 组，最后再释放一个空区才报成功。"
+            "覆盖生效但尚未落位时，单块读取返回新值且物理区号/槽号为空。"
+            "已有搬迁或成对覆盖进行中时返回 409；参与组普通写返回 503；"
+            "第三组只要有空槽照常写入。"
+        ),
+        responses={
+            200: {"description": "两块均已落位，且已腾出一个空区"},
+            400: {"description": "数据长度不符 / base64 非法"},
+            404: {"description": "参与块尚无数据"},
+            409: {"description": "已有搬迁或成对覆盖进行中"},
+        },
+    )
+    async def pair_swap(body: PairWriteRequest, req: Request):
+        store = get_store(req)
+        slots = store.slots_per_region
+        for gid, bid, label in (
+            (body.group_a, body.block_a, "a"),
+            (body.group_b, body.block_b, "b"),
+        ):
+            if not (0 <= gid < store_mod.GROUP_COUNT):
+                raise HTTPException(
+                    422, f"group_{label} 须在 0..{store_mod.GROUP_COUNT - 1}"
+                )
+            if not (0 <= bid < slots):
+                raise HTTPException(422, f"block_{label} 须在 0..{slots - 1}")
+        if (body.group_a, body.block_a) == (body.group_b, body.block_b):
+            raise HTTPException(422, "成对覆盖的两个块必须不同")
+        if body.group_a == body.group_b:
+            raise HTTPException(422, "成对覆盖必须选择不同组的两个块")
+        try:
+            data_a, data_b = body.decode(store.block_size)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if len(data_a) != store.block_size or len(data_b) != store.block_size:
+            raise HTTPException(
+                400,
+                f"两块数据长度都须等于 BLOCK_SIZE={store.block_size} 字节",
+            )
+
+        async with req.app.state.write_lock:
+            store.start_pair_swap(
+                body.group_a,
+                body.block_a,
+                data_a,
+                body.group_b,
+                body.block_b,
+                data_b,
+            )
+
+        # 生效已在上面的事务里提交；这里把落位阶段跑完才报成功
+        await _drain_pair_swap(req)
+        row_a = store.read_latest(body.group_a, body.block_a)
+        row_b = store.read_latest(body.group_b, body.block_b)
+        return {
+            "status": "completed",
+            "detail": "两个新值已同时生效并全部落位，已腾出一个空区",
+            "pair_id": None,
+            "writes": [
+                _to_block_response(body.group_a, body.block_a, row_a).model_dump(),
+                _to_block_response(body.group_b, body.block_b, row_b).model_dump(),
+            ],
+            "last_step": req.app.state.last_pair_step,
+        }
+
+    @app.get(
+        "/pairs",
+        response_model=PairSwapResponse,
+        tags=["pairs"],
+        summary="查看当前成对覆盖进度（无覆盖时 in_progress=false）",
+    )
+    def get_pair(req: Request):
+        pair = get_store(req).get_pair_swap()
+        if pair is None:
+            return PairSwapResponse(in_progress=False)
+        return PairSwapResponse(in_progress=True, **pair)
+
+    @app.post(
+        "/pairs/resume",
+        tags=["pairs"],
+        summary="重启后续跑未完成的成对覆盖落位（可重复调用）",
+    )
+    async def resume_pair(req: Request):
+        store = get_store(req)
+        if store.get_pair_swap() is None:
+            return {"status": "no_pair_swap", "detail": "当前没有进行中的成对覆盖"}
+        await _drain_pair_swap(req)
+        return {"status": "completed", "last_step": req.app.state.last_pair_step}
 
     @app.put(
         "/groups/{group_id}/blocks/{block_id}",
@@ -183,7 +378,7 @@ def create_app() -> FastAPI:
                         content={
                             "detail": (
                                 f"组 {group_id} 的物理区 {result['region_id']} 已满，"
-                                "spare 区正被其他组搬迁占用，请稍后重试"
+                                "spare 区正被其他搬迁/成对覆盖占用，请稍后重试"
                             )
                         },
                     )
